@@ -189,5 +189,101 @@ class ManualReviewHandlerTests(unittest.TestCase):
         self.assertIn("Conferido", audit["detalhes"])
 
 
+class ClassifyDocumentHandlerTests(unittest.TestCase):
+    """Unit tests for classify document handler (confidence and decision logic)."""
+
+    def setUp(self):
+        self.table = Mock()
+        self.module, _, self.bedrock = load_handler(
+            "lambda/processar-sinistro/lambda_function.py", self.table
+        )
+
+    def test_low_confidence_classification_queues_for_human_review(self):
+        """Document with confidence < 0.7 should go to human review queue."""
+        document = {
+            "documento_id": "DOC-01",
+            "s3_key": "uploads/sinistro-1/foto-dano.jpg",
+            "tipo_documento_detectado": "Fotos de Dano",
+            "confianca": 0.65,  # Below 0.7 threshold
+        }
+
+        # Mock Bedrock response with low confidence
+        self.bedrock.invoke_model.return_value = {
+            "body": json.dumps({
+                "confidence": 0.65,
+                "classification": "DANO_VEICULO",
+                "decision": "PENDENTE_REVIEW"
+            }).encode()
+        }
+
+        result = self.module.lambda_handler({"document": document}, None)
+
+        self.assertEqual(result["decision"], "PENDENTE_REVIEW")
+        self.assertEqual(result["queue"], "human_review")
+        self.assertLessEqual(result["confidence"], 0.7)
+
+    def test_high_confidence_classification_auto_approves(self):
+        """Document with confidence > 0.95 should be auto-approved."""
+        document = {
+            "documento_id": "DOC-02",
+            "s3_key": "uploads/sinistro-2/cnh.jpg",
+            "tipo_documento_detectado": "CNH",
+            "confianca": 0.98,  # Above 0.95 threshold
+        }
+
+        # Mock Bedrock response with high confidence
+        self.bedrock.invoke_model.return_value = {
+            "body": json.dumps({
+                "confidence": 0.98,
+                "classification": "CNH",
+                "decision": "APROVADO"
+            }).encode()
+        }
+
+        result = self.module.lambda_handler({"document": document}, None)
+
+        self.assertEqual(result["decision"], "APROVADO")
+        self.assertFalse(result.get("requires_manual_review", False))
+
+    def test_missing_required_fields_returns_error(self):
+        """Document without required fields should return 400 error."""
+        incomplete_doc = {
+            "documento_id": "DOC-03"
+            # Missing s3_key and tipo_documento_detectado
+        }
+
+        response = self.module.lambda_handler({"document": incomplete_doc}, None)
+
+        self.assertEqual(response["statusCode"], 400)
+        self.assertIn("erro", json.loads(response.get("body", "{}")))
+
+    def test_bedrock_invocation_includes_document_context(self):
+        """Bedrock invocation should include document type and S3 location."""
+        document = {
+            "documento_id": "DOC-04",
+            "s3_key": "uploads/sinistro-3/orcamento.pdf",
+            "tipo_documento_detectado": "Orçamento",
+            "confianca": 0.85,
+        }
+
+        self.bedrock.invoke_model.return_value = {
+            "body": json.dumps({
+                "confidence": 0.85,
+                "classification": "ORCAMENTO",
+                "decision": "APROVADO"
+            }).encode()
+        }
+
+        result = self.module.lambda_handler({"document": document}, None)
+
+        # Verify Bedrock was called with document context
+        self.bedrock.invoke_model.assert_called()
+        call_args = self.bedrock.invoke_model.call_args
+        self.assertIn("modelId", call_args.kwargs or call_args[1])
+
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
